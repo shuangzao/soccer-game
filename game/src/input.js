@@ -1,105 +1,106 @@
-// Keyboard and mouse input. One job: turn raw events into a control object
-// the world reads each step, plus edge-triggered actions (pass, pause, ...).
-// Mouse position is reported in canvas pixels; main.js maps it to pitch
-// coordinates for click-to-pass and shot aiming.
-import { KEYS } from './config.js';
-
-const ACTION_PASS = 1;
-const ACTION_PAUSE = 2;
-const ACTION_MUTE = 4;
-const ACTION_CONFIRM = 8;
-
-export { ACTION_PASS, ACTION_PAUSE, ACTION_MUTE, ACTION_CONFIRM };
+// Riverside Cup — keyboard, mouse and touch input. The game reads this each
+// tick and turns it into one intent for the human-controlled player.
 
 export function createInput(canvas) {
-  const down = new Set();
-  let actions = 0;
-  let mouse = { x: 0, y: 0, inside: false, clicked: null };
-  let shootHeld = false;
-
-  function key(e) {
-    return e.code;
-  }
-
-  function onKeyDown(e) {
-    const c = key(e);
-    if (KEYS.up.includes(c) || KEYS.down.includes(c) || KEYS.left.includes(c) || KEYS.right.includes(c) || KEYS.shoot.includes(c)) {
-      e.preventDefault();
-    }
-    if (e.repeat) return;
-    down.add(c);
-    if (KEYS.pass.includes(c)) actions |= ACTION_PASS;
-    if (KEYS.pause.includes(c)) actions |= ACTION_PAUSE;
-    if (KEYS.mute.includes(c)) actions |= ACTION_MUTE;
-    if (KEYS.confirm.includes(c)) actions |= ACTION_CONFIRM;
-    if (KEYS.shoot.includes(c)) shootHeld = true;
-  }
-
-  function onKeyUp(e) {
-    const c = key(e);
-    down.delete(c);
-    if (KEYS.shoot.includes(c)) shootHeld = false;
-  }
-
-  function onMouseMove(e) {
-    const r = canvas.getBoundingClientRect();
-    mouse.x = ((e.clientX - r.left) / r.width) * canvas.width;
-    mouse.y = ((e.clientY - r.top) / r.height) * canvas.height;
-    mouse.inside = true;
-  }
-
-  function onMouseDown(e) {
-    onMouseMove(e);
-    mouse.clicked = { x: mouse.x, y: mouse.y, at: performance.now() };
-  }
-
-  function onBlur() {
-    down.clear();
-    shootHeld = false;
-  }
-
-  window.addEventListener('keydown', onKeyDown);
-  window.addEventListener('keyup', onKeyUp);
-  canvas.addEventListener('mousemove', onMouseMove);
-  canvas.addEventListener('mousedown', onMouseDown);
-  window.addEventListener('blur', onBlur);
-
-  function held(list) {
-    return list.some((c) => down.has(c));
-  }
-
-  return {
-    // Movement vector (-1..1 each axis) from WASD or the arrow keys.
-    move() {
-      let x = 0;
-      let y = 0;
-      if (held(KEYS.left)) x -= 1;
-      if (held(KEYS.right)) x += 1;
-      if (held(KEYS.up)) y -= 1;
-      if (held(KEYS.down)) y += 1;
-      if (x !== 0 && y !== 0) {
-        const s = 1 / Math.SQRT2;
-        x *= s;
-        y *= s;
-      }
-      return { x, y };
-    },
-    sprint() {
-      return held(KEYS.sprint);
-    },
-    isShootHeld() {
-      return shootHeld;
-    },
-    mouse() {
-      return mouse;
-    },
-    // Edge-triggered actions since the last call; each fires once.
-    takeActions() {
-      const a = actions;
-      actions = 0;
-      const clicked = mouse.clicked;
-      mouse.clicked = null;
-      return { actions: a, clicked };
-    },
+  const keys = new Set();
+  const input = {
+    keys,
+    click: null, // { x, y } in canvas CSS pixels, consumed by main.js
+    touchMove: null, // { x, y } virtual-stick direction, -1..1
+    touchShoot: false,
+    touchPass: false,
+    pressed: new Set(), // keys pressed since the last tick (edge-triggered)
   };
+
+  const KEYMAP = {
+    KeyW: 'up', ArrowUp: 'up',
+    KeyS: 'down', ArrowDown: 'down',
+    KeyA: 'left', ArrowLeft: 'left',
+    KeyD: 'right', ArrowRight: 'right',
+    ShiftLeft: 'sprint', ShiftRight: 'sprint',
+    Space: 'shoot',
+    KeyX: 'pass',
+    KeyP: 'pause',
+    KeyM: 'mute',
+    Enter: 'enter',
+  };
+
+  window.addEventListener('keydown', (e) => {
+    const action = KEYMAP[e.code];
+    if (!action) return;
+    if (['up', 'down', 'left', 'right', 'shoot', 'sprint'].includes(action)) e.preventDefault();
+    if (!e.repeat) input.pressed.add(action);
+    keys.add(action);
+    if (action === 'shoot') input.ensureAudio?.();
+  });
+  window.addEventListener('keyup', (e) => {
+    const action = KEYMAP[e.code];
+    if (action) keys.delete(action);
+  });
+  window.addEventListener('blur', () => keys.clear());
+
+  canvas.addEventListener('pointerdown', (e) => {
+    input.ensureAudio?.();
+    const rect = canvas.getBoundingClientRect();
+    input.click = { x: e.clientX - rect.left, y: e.clientY - rect.top };
+  });
+
+  // Touch: drag on the left half to run, tap the right half to pass,
+  // hold the right half to charge a shot. Simple, and it never fights the
+  // mouse path above.
+  let touchStart = null;
+  canvas.addEventListener('touchstart', (e) => {
+    e.preventDefault();
+    input.ensureAudio?.();
+    const t = e.changedTouches[0];
+    touchStart = { x: t.clientX, y: t.clientY, id: t.identifier };
+  }, { passive: false });
+  canvas.addEventListener('touchmove', (e) => {
+    e.preventDefault();
+    for (const t of e.changedTouches) {
+      if (touchStart && t.identifier === touchStart.id) {
+        const dx = (t.clientX - touchStart.x) / 60;
+        const dy = (t.clientY - touchStart.y) / 60;
+        input.touchMove = { x: Math.max(-1, Math.min(1, dx)), y: Math.max(-1, Math.min(1, dy)) };
+      }
+    }
+  }, { passive: false });
+  canvas.addEventListener('touchend', (e) => {
+    for (const t of e.changedTouches) {
+      if (touchStart && t.identifier === touchStart.id) {
+        const moved = Math.hypot(t.clientX - touchStart.x, t.clientY - touchStart.y);
+        if (moved < 12) input.touchPass = true; // a tap is a pass
+        touchStart = null;
+        input.touchMove = null;
+      }
+    }
+  });
+
+  return input;
+}
+
+// Turn the raw input state into a movement/shoot/pass intent. `aimY` is the
+// vertical aim (-1 top .. 1 bottom) used when a shot is released.
+export function readIntent(input) {
+  let mx = 0, my = 0;
+  if (input.keys.has('left')) mx -= 1;
+  if (input.keys.has('right')) mx += 1;
+  if (input.keys.has('up')) my -= 1;
+  if (input.keys.has('down')) my += 1;
+  if (input.touchMove) { mx = input.touchMove.x; my = input.touchMove.y; }
+  const len = Math.hypot(mx, my);
+  if (len > 1) { mx /= len; my /= len; }
+  return {
+    mx, my,
+    sprint: input.keys.has('sprint'),
+    shoot: input.keys.has('shoot') || input.touchShoot,
+    pass: input.pressed.has('pass') || input.touchPass,
+    aimY: my, // shooting while pushing up/down aims for that side
+  };
+}
+
+export function consumeEdges(input) {
+  input.pressed.clear();
+  input.touchPass = false;
+  input.click = null;
 }

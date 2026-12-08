@@ -1,100 +1,61 @@
-// Meadow Cup — pitch, teams and tuning. One place for every number the
-// simulation and the renderer share, so a balance change is one edit here.
+// Riverside Cup — all tuning constants in one place.
+// Units are pitch units (the pitch is 1040 x 660); speeds are units/second;
+// times are real seconds. 3 real minutes = 90 game minutes.
 
-export const VIEW_W = 1280;
-export const VIEW_H = 800;
+export const CFG = {
+  pitchW: 1040,
+  pitchH: 660,
+  goalHalf: 85, // half the goal-mouth width (mouth = 170)
+  goalDepth: 42,
+  postR: 7,
+  ballR: 9,
+  playerR: 15,
 
-// Logical pitch, in the units the simulation runs in. The renderer maps
-// this onto the canvas with a margin for the crowd and the scoreboard.
-export const PITCH = {
-  w: 1040,
-  h: 640,
-  marginX: 90,
-  marginY: 70,
-  goalH: 170, // goal mouth height
-  goalDepth: 34,
-  postR: 5,
-};
+  matchSeconds: 180, // 3 real minutes
+  halfSeconds: 90,
+  halftimePause: 4, // real seconds the half-time overlay shows
+  goalCelebrate: 2.6, // real seconds the GOAL! banner shows
+  kickoffFreeze: 0.7, // real seconds teams hold formation after a kickoff
 
-export const STEP = 1 / 60; // fixed simulation step, seconds
+  runSpeed: 218,
+  sprintSpeed: 288,
+  carrySpeedMul: 0.88,
+  accel: 1500,
+  friction: 0.55, // player velocity damping per second when no input
+  ballFriction: 0.62, // ball velocity damping per second
+  ballMaxSpeed: 980,
 
-// A 3-real-minute match is 90 game-minutes: 1 real second is 30 game-seconds.
-export const GAME_SECONDS_PER_REAL = 30;
-export const HALF_GAME_MINUTES = 45;
-export const FULL_GAME_MINUTES = 90;
+  staminaMax: 100,
+  staminaDrain: 26, // per second while sprinting
+  staminaRegen: 15, // per second while not sprinting
+  staminaMinSprint: 12, // need at least this much to start a sprint
 
-export const TEAMS = {
-  home: {
-    name: 'Meadow FC',
-    short: 'MEA',
-    color: '#2fae5f', // green kits
-    dark: '#1d7a40',
-    light: '#7fe0a4',
-    text: '#ffffff',
-  },
-  away: {
-    name: 'Brookside',
-    short: 'BRO',
-    color: '#e8702a', // orange kits
-    dark: '#a84a12',
-    light: '#ffb37a',
-    text: '#ffffff',
-  },
-};
+  dribbleDist: 21, // ball sits this far ahead of its carrier
+  trapRange: 27, // loose ball is trapped by the nearest player inside this
+  trapBallSpeed: 300, // ball faster than this cannot be trapped
+  carrierStagger: 0.35, // seconds a tackled carrier cannot re-trap the ball
 
-// Movement speeds, units per second.
-export const SPEED = {
-  walk: 175, // base outfield speed
-  dribble: 158, // carrying the ball is a touch slower
-  sprint: 248, // Shift: costs stamina
-  gk: 200, // goalkeeper's burst when diving
-  ballFriction: 0.55, // ball velocity kept per second (exponential decay)
-  ballMax: 900,
-  pass: 430,
-  shotMin: 360,
-  shotMax: 640,
-  clearance: 520,
-};
+  tackleRange: 30,
+  tackleCooldown: 1.8,
+  tackleSuccess: 0.58,
+  tacklePopSpeed: 215, // loose ball speed after a successful tackle
+  tackleStumble: 0.45, // seconds a failed tackler is slowed
 
-export const STAMINA = {
-  max: 100,
-  drainPerSec: 26, // sprinting
-  regenPerSec: 15, // not sprinting
-  lockoutBelow: 12, // sprint locked until stamina recovers past this
-  lockoutUntil: 30,
-};
+  passSpeed: 540,
+  passLead: 0.35, // seconds of the receiver's motion the pass leads by
+  shootChargeTime: 0.85, // seconds holding Space to reach full power
+  shootMinPower: 470,
+  shootMaxPower: 920,
+  shootWobble: 20, // aim wobble in pitch units at the goal line
 
-export const SHOOT = {
-  chargePerSec: 1.35, // hold Space ~0.75 s for a full-power shot
-  minCharge: 0.2, // a tap is a pass, not a shot
-  range: 430, // AI starts thinking about shooting inside this distance
-  aimError: 26, // units of wobble on an AI shot's aim point
-};
+  gkDiveSpeed: 400,
+  gkDiveTime: 0.45,
+  gkCatchRange: 30,
+  gkClearDelay: 0.55, // seconds the GK holds the ball before clearing
 
-export const TACKLE = {
-  range: 26, // defender close enough to poke the ball loose
-  cooldown: 1.8, // seconds between tackle attempts per player
-  looseSpeed: 200, // how hard the ball pops out
-  stagger: 0.35, // seconds the tackled carrier cannot trap the ball again
-};
+  aiThink: 0.15, // seconds between AI re-evaluations per player
+  aiShootRange: 305, // AI shoots inside this distance to the goal
+  aiPassPressure: 42, // AI passes when an opponent is this close
 
-// Restarts and celebrations, real seconds.
-export const TIMING = {
-  goalCelebrate: 2.6,
-  restartFreeze: 1.4, // throw-in / goal-kick / corner setup
-  halftime: 3.0,
-  kickoffFreeze: 0.8,
-};
-
-export const KEYS = {
-  up: ['KeyW', 'ArrowUp'],
-  down: ['KeyS', 'ArrowDown'],
-  left: ['KeyA', 'ArrowLeft'],
-  right: ['KeyD', 'ArrowRight'],
-  sprint: ['ShiftLeft', 'ShiftRight'],
-  shoot: ['Space'],
-  pass: ['KeyX', 'KeyK'],
-  pause: ['KeyP'],
-  mute: ['KeyM'],
-  confirm: ['Enter', 'Space'],
+  crowdCount: 260,
 };

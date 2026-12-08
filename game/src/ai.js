@@ -1,221 +1,223 @@
-// Meadow Cup — team AI. One job: write a control object for every player of
-// a team each step. The human's player is skipped (main.js drives it);
-// in screenshots and simulations the AI drives all ten.
-//
-// Behaviour: the carrier dribbles at the goal, shoots inside range, passes
-// when pressed; off-ball players run to space; the nearest defender presses
-// the carrier, the rest mark goal-side; the keeper tracks the ball on his
-// line, dives at danger and clears upfield when he holds it.
-import { PITCH, SPEED, SHOOT, STAMINA } from './config.js';
+// Riverside Cup — team AI. Each AI-controlled player re-thinks every
+// aiThink seconds: where to run, when to sprint, when to shoot or pass.
+// The human's team is AI-driven too, except for the one player the human
+// controls (main.js fills that player's intent from the keyboard instead).
 
-function clamp(v, lo, hi) {
-  return v < lo ? lo : v > hi ? hi : v;
+import { CFG as C } from './config.js';
+import { clamp, dist } from './random.js';
+
+const CY = C.pitchH / 2;
+
+// Home spots (attacking +x); mirrored for a team attacking -x.
+const SPOTS = [
+  [70, CY],
+  [300, 170],
+  [300, 490],
+  [520, 250],
+  [520, 410],
+];
+
+function spotFor(world, p) {
+  const dir = world.attackDir[p.team];
+  const [bx, by] = SPOTS[p.i % 5];
+  return { x: dir === 1 ? bx : C.pitchW - bx, y: by };
 }
 
-function dist(ax, ay, bx, by) {
-  return Math.hypot(ax - bx, ay - by);
+function goalX(world, team) {
+  return world.attackDir[team] === 1 ? C.pitchW : 0;
 }
 
-export function createAI(rng) {
-  // Per-player memory: decision timers and the shot-charge state.
-  const memory = new Map();
+function ownGoalX(world, team) {
+  return world.attackDir[team] === 1 ? 0 : C.pitchW;
+}
 
-  function mem(player) {
-    let m = memory.get(player.id);
-    if (!m) {
-      m = { thinkT: rng.next() * 0.12, passCd: 0, charging: false, target: null };
-      memory.set(player.id, m);
-    }
-    return m;
+function nearestOpp(world, p, maxD = Infinity) {
+  let best = null;
+  let bestD = maxD;
+  for (const o of world.players) {
+    if (o.team === p.team) continue;
+    const d = dist(o.x, o.y, p.x, p.y);
+    if (d < bestD) { bestD = d; best = o; }
   }
+  return { player: best, d: bestD };
+}
 
-  function seek(player, tx, ty, sprint) {
-    const dx = tx - player.x;
-    const dy = ty - player.y;
-    const len = Math.hypot(dx, dy);
-    if (len < 6) {
-      player.control.mx = 0;
-      player.control.my = 0;
+function mostOpenMate(world, p) {
+  let best = null;
+  let bestScore = -Infinity;
+  for (const q of world.players) {
+    if (q.team !== p.team || q.i === p.i) continue;
+    const pressure = nearestOpp(world, q).d;
+    const forward = (q.x - p.x) * world.attackDir[p.team];
+    const score = Math.min(pressure, 160) + forward * 0.35;
+    if (score > bestScore) { bestScore = score; best = q; }
+  }
+  return best;
+}
+
+// One intent per player; `controlled[i] === true` means the human drives
+// that player, so the AI leaves the slot empty.
+export function aiIntents(world, controlled) {
+  const b = world.ball;
+  const intents = new Array(10).fill(null);
+  const carrier = b.carrier >= 0 ? world.players[b.carrier] : null;
+
+  for (const p of world.players) {
+    if (controlled[p.i]) continue;
+    if (p.aiT == null) p.aiT = world.rng() * C.aiThink;
+    p.aiT -= 1 / 60;
+    if (p.aiT > 0 && p.aiTarget && b.carrier === p.aiCarrierSeen) {
+      // Keep running at the last decision until the next think tick.
+      intents[p.i] = intentToward(world, p);
+      continue;
+    }
+    p.aiT = C.aiThink;
+    p.aiCarrierSeen = b.carrier;
+    decide(world, p, carrier, intents);
+    if (!intents[p.i]) intents[p.i] = intentToward(world, p);
+  }
+  return intents;
+}
+
+function intentToward(world, p) {
+  const t = p.aiTarget || { x: p.x, y: p.y };
+  const dx = t.x - p.x, dy = t.y - p.y;
+  const d = Math.hypot(dx, dy);
+  const it = {
+    mx: d > 6 ? dx / d : 0,
+    my: d > 6 ? dy / d : 0,
+    sprint: d > 170 && p.stamina > 25,
+    shoot: false,
+    pass: false,
+    clear: false,
+    aimY: p.aiAimY || 0,
+  };
+  if (p.aiShootHold) it.shoot = true;
+  if (p.aiPassTo != null) {
+    it.pass = true;
+    it.passTo = p.aiPassTo;
+    p.aiPassTo = null;
+  }
+  if (p.aiClear) it.clear = true;
+  return it;
+}
+
+function decide(world, p, carrier, intents) {
+  const b = world.ball;
+  const gx = goalX(world, p.team);
+  const ogx = ownGoalX(world, p.team);
+  p.aiShootHold = false;
+  p.aiClear = false;
+  p.aiAimY = 0;
+
+  // ---- goalkeeper ----
+  if (p.role === 'GK') {
+    if (carrier === p) {
+      // Hold the ball a beat, then clear it upfield.
+      p.aiTarget = { x: p.x, y: p.y };
+      if (p.carrierTime > 0.4) p.aiClear = true;
+      return;
+    }
+    const lineX = ogx === 0 ? 34 : C.pitchW - 34;
+    const ty = clamp(CY + (b.y - CY) * 0.55, CY - 78, CY + 78);
+    if (b.carrier < 0 && dist(p.x, p.y, b.x, b.y) < 130 && Math.hypot(b.vx, b.vy) < 240) {
+      p.aiTarget = { x: b.x, y: b.y }; // smother a slow loose ball
     } else {
-      player.control.mx = dx / len;
-      player.control.my = dy / len;
+      p.aiTarget = { x: lineX, y: ty };
     }
-    player.control.sprint = !!sprint && len > 40;
+    return;
   }
 
-  function stop(player) {
-    player.control.mx = 0;
-    player.control.my = 0;
-    player.control.sprint = false;
+  const myTeamHasBall = carrier && carrier.team === p.team;
+  const oppHasBall = carrier && carrier.team !== p.team;
+
+  // ---- I have the ball ----
+  if (carrier === p) {
+    const dGoal = dist(p.x, p.y, gx, CY);
+    const press = nearestOpp(world, p);
+    if (dGoal < C.aiShootRange && world.rng() < 0.75) {
+      // Shoot: aim away from the keeper, charge harder from further out.
+      const gk = world.players[(1 - p.team) * 5];
+      p.aiAimY = gk.y > CY ? -0.55 : 0.55;
+      const want = clamp(0.45 + dGoal / 700, 0.5, 0.92);
+      if (p.charge < want) {
+        p.aiShootHold = true;
+        p.aiTarget = { x: gx, y: CY + p.aiAimY * 60 };
+      }
+      // Releasing happens when charge reaches `want`: the world shoots on
+      // the tick the hold drops, so hold until then, then stop holding.
+      if (p.charge >= want) p.aiShootHold = false;
+      return;
+    }
+    if (press.d < C.aiPassPressure && world.rng() < 0.8) {
+      const mate = mostOpenMate(world, p);
+      if (mate) {
+        p.aiPassTo = mate.i;
+        p.aiTarget = { x: p.x, y: p.y };
+        return;
+      }
+    }
+    // Dribble toward goal, steering around the nearest defender.
+    const tx = gx;
+    let ty = CY + (p.y > CY ? -1 : 1) * 60;
+    if (press.player && press.d < 90) {
+      ty = p.y + (p.y < press.player.y ? -70 : 70);
+    }
+    p.aiTarget = { x: tx, y: clamp(ty, 60, C.pitchH - 60) };
+    return;
   }
 
-  function decide(world, team, humanId) {
-    const st = world.state;
-    const players = st.players.filter((p) => p.team === team);
-    const foes = st.players.filter((p) => p.team !== team);
-    const ball = st.ball;
-    const carrier = st.players.find((p) => p.id === ball.carrier) || null;
-    const hasBall = carrier && carrier.team === team;
-    const goalX = world.goalLineX(team);
-    const ownX = world.ownGoalX(team);
-    const my = st.attackDir[team];
-    const ballSpeed = Math.hypot(ball.vx, ball.vy);
+  // ---- my team has the ball: offer a passing lane / spread out ----
+  if (myTeamHasBall) {
+    const spot = spotFor(world, p);
+    const pull = 0.35; // drift toward the ball's x so lanes stay open
+    p.aiTarget = {
+      x: clamp(spot.x + (b.x - spot.x) * pull, 60, C.pitchW - 60),
+      y: clamp(spot.y + (b.y - spot.y) * 0.25, 50, C.pitchH - 50),
+    };
+    return;
+  }
 
-    for (const p of players) {
-      if (humanId && p.id === humanId) continue;
-      const m = mem(p);
-      m.thinkT -= 1 / 60;
-      m.passCd -= 1 / 60;
-      // A tackle ends any shot being charged.
-      if (carrier !== p) m.charging = false;
-      const c = p.control;
-      c.passTo = null;
-
-      // --- goalkeeper ---
-      if (p.role === 'gk') {
-        if (ball.carrier === p.id) {
-          // Hold it a beat, then clear upfield to the furthest forward.
-          const fw = players.filter((q) => q.role === 'fw')
-            .sort((a, b) => Math.abs(b.x - goalX) - Math.abs(a.x - goalX))[0];
-          const target = fw || { x: PITCH.w / 2, y: PITCH.h / 2 };
-          c.passTo = { x: clamp(target.x + my * 60, 80, PITCH.w - 80), y: target.y };
-          stop(p);
-          continue;
-        }
-        const danger = ballSpeed > 220 && ((my === 1 && ball.vx < 0) || (my === -1 && ball.vx > 0));
-        const ballClose = dist(ball.x, ball.y, ownX, PITCH.h / 2) < 300;
-        if (ball.shot && danger) {
-          // A shot is coming: dive at where it will cross the goal line.
-          const t = clamp((ownX - ball.x) / (ball.vx || 1), 0, 1.2);
-          const iy = clamp(ball.y + ball.vy * t, PITCH.h / 2 - 90, PITCH.h / 2 + 90);
-          seek(p, ownX === 0 ? 44 : PITCH.w - 44, iy, true);
-        } else if (!ball.carrier && danger && ballClose) {
-          // Dive: burst at the ball's line.
-          const t = clamp((ownX - ball.x) / (ball.vx || 1), 0, 0.6);
-          seek(p, ball.x + ball.vx * t, ball.y + ball.vy * t, true);
-        } else {
-          // Track the ball along the line, a step in front of it.
-          const gx = ownX === 0 ? 46 : PITCH.w - 46;
-          const gy = clamp(ball.y, PITCH.h / 2 - 110, PITCH.h / 2 + 110);
-          seek(p, gx, gy, false);
-        }
-        continue;
-      }
-
-      // --- the ball carrier ---
-      if (carrier === p) {
-        const goalDist = dist(p.x, p.y, goalX, PITCH.h / 2);
-        const gk = foes.find((q) => q.role === 'gk');
-        const nearestFoe = foes.reduce((best, q) => {
-          const d = dist(p.x, p.y, q.x, q.y);
-          return d < best.d ? { q, d } : best;
-        }, { q: null, d: Infinity });
-        const pressed = nearestFoe.d < 55;
-
-        if (m.charging) {
-          // Keep holding until the shot is charged, then let go.
-          c.shootHeld = true;
-          if (p.charge >= 0.65) {
-            c.shootHeld = false;
-            m.charging = false;
-          }
-          seek(p, goalX, PITCH.h / 2, false);
-          continue;
-        }
-        if (goalDist < SHOOT.range && (!pressed || goalDist < 260)) {
-          // Shoot at the far post from the keeper — close in, even pressed.
-          const farY = gk && gk.y < PITCH.h / 2
-            ? PITCH.h / 2 + 62
-            : PITCH.h / 2 - 62;
-          const err = (rng.next() - 0.5) * 2 * SHOOT.aimError;
-          c.aim = { x: goalX, y: clamp(farY + err, PITCH.h / 2 - 78, PITCH.h / 2 + 78) };
-          c.shootHeld = true;
-          m.charging = true;
-          seek(p, goalX, PITCH.h / 2, false);
-          continue;
-        }
-        if (pressed && m.passCd <= 0) {
-          // Pass to the teammate with the most space ahead of the ball.
-          let bestMate = null;
-          let bestScore = -Infinity;
-          for (const mate of players) {
-            if (mate === p || mate.role === 'gk') continue;
-            const forward = (mate.x - p.x) * my;
-            const nearestOpp = Math.min(...foes.map((q) => dist(mate.x, mate.y, q.x, q.y)));
-            const score = forward * 0.6 + nearestOpp - Math.abs(mate.y - PITCH.h / 2) * 0.2;
-            if (score > bestScore) {
-              bestScore = score;
-              bestMate = mate;
-            }
-          }
-          if (bestMate) {
-            c.passTo = { x: bestMate.x + bestMate.vx * 0.25, y: bestMate.y + bestMate.vy * 0.25 };
-            m.passCd = 0.9;
-            continue;
-          }
-        }
-        // Dribble at goal, steering around the nearest defender.
-        let tx = goalX;
-        let ty = PITCH.h / 2 + (p.y < PITCH.h / 2 ? -40 : 40);
-        if (nearestFoe.q && nearestFoe.d < 80) {
-          const side = p.y < nearestFoe.q.y ? -1 : 1;
-          ty = clamp(p.y + side * 90, 60, PITCH.h - 60);
-        }
-        seek(p, tx, ty, goalDist > 260);
-        continue;
-      }
-
-      // --- off the ball ---
-      if (hasBall) {
-        // Attack: run to space ahead of the ball, spread out.
-        const spots = world.formation(my);
-        const spot = spots[p.index];
-        const tx = clamp(spot.x + (ball.x - PITCH.w / 2) * 0.35, 50, PITCH.w - 50);
-        const ty = clamp(spot.y + (ball.y - PITCH.h / 2) * 0.35, 50, PITCH.h - 50);
-        // Forwards push beyond the ball; defenders hold behind it.
-        const push = p.role === 'fw' ? 70 * my : -30 * my;
-        seek(p, clamp(tx + push, 50, PITCH.w - 50), ty, false);
-      } else if (ball.carrier) {
-        // Defend: closest outfield player presses, the rest mark goal-side.
-        const ranked = players
-          .filter((q) => q.role !== 'gk')
-          .map((q) => ({ q, d: dist(q.x, q.y, ball.x, ball.y) }))
-          .sort((a, b) => a.d - b.d);
-        if (ranked[0] && ranked[0].q === p) {
-          seek(p, ball.x, ball.y, dist(p.x, p.y, ball.x, ball.y) > 120);
-        } else {
-          const mark = foes
-            .filter((q) => q.role !== 'gk')
-            .reduce((best, q) => {
-              const d = dist(p.x, p.y, q.x, q.y);
-              return d < best.d ? { q, d } : best;
-            }, { q: null, d: Infinity });
-          if (mark.q) {
-            // Stand between the marked man and our goal.
-            const tx = mark.q.x + (ownX - mark.q.x) * 0.22;
-            const ty = mark.q.y + (PITCH.h / 2 - mark.q.y) * 0.15;
-            seek(p, tx, ty, false);
-          } else {
-            const spots = world.formation(my);
-            seek(p, spots[p.index].x, spots[p.index].y, false);
-          }
-        }
-      } else {
-        // Loose ball: nearest chases it, the rest hold shape.
-        const ranked = players
-          .filter((q) => q.role !== 'gk')
-          .map((q) => ({ q, d: dist(q.x, q.y, ball.x, ball.y) }))
-          .sort((a, b) => a.d - b.d);
-        if (ranked[0] && ranked[0].q === p) {
-          seek(p, ball.x + ball.vx * 0.2, ball.y + ball.vy * 0.2, true);
-        } else {
-          const spots = world.formation(my);
-          const spot = spots[p.index];
-          seek(p, spot.x, spot.y, false);
-        }
-      }
+  // ---- loose ball: the closest outfielders chase it ----
+  if (!carrier) {
+    const rank = world.players
+      .filter((q) => q.team === p.team && q.role !== 'GK')
+      .map((q) => ({ q, d: dist(q.x, q.y, b.x, b.y) }))
+      .sort((a, z) => a.d - z.d);
+    if (rank[0] && rank[0].q.i === p.i) {
+      p.aiTarget = { x: b.x, y: b.y };
+      return;
+    }
+    if (rank[1] && rank[1].q.i === p.i) {
+      p.aiTarget = { x: b.x + (p.x - b.x) * 0.2, y: b.y };
+      return;
     }
   }
 
-  return { decide };
+  // ---- opponents have the ball: press with the two nearest, mark the rest ----
+  if (oppHasBall) {
+    const rank = world.players
+      .filter((q) => q.team === p.team && q.role !== 'GK')
+      .map((q) => ({ q, d: dist(q.x, q.y, carrier.x, carrier.y) }))
+      .sort((a, z) => a.d - z.d);
+    const idx = rank.findIndex((r) => r.q.i === p.i);
+    if (idx === 0 || (idx === 1 && rank[0].d > 130)) {
+      p.aiTarget = { x: carrier.x, y: carrier.y }; // press the carrier
+      return;
+    }
+    // Mark the nearest attacker, goal-side of them.
+    const attackers = world.players
+      .filter((q) => q.team !== p.team && q.role !== 'GK')
+      .map((q) => ({ q, d: dist(q.x, q.y, p.x, p.y) }))
+      .sort((a, z) => a.d - z.d);
+    const mark = attackers[0] ? attackers[0].q : carrier;
+    p.aiTarget = {
+      x: clamp(mark.x + (ogx - mark.x) * 0.18, 40, C.pitchW - 40),
+      y: clamp(mark.y + (CY - mark.y) * 0.12, 40, C.pitchH - 40),
+    };
+    return;
+  }
+
+  // Fallback: hold the formation spot.
+  p.aiTarget = spotFor(world, p);
 }

@@ -1,614 +1,514 @@
-// Meadow Cup — the match simulation. Pure logic, no DOM: the browser loop,
-// the screenshot stager and the headless balance simulation all drive it
-// through the same step() call. One fixed step is 1/60 s.
-//
-// A control object per player, written each step by input (the human) or by
-// ai.js (everyone else):
-//   { mx, my, sprint, shootHeld, passTo, aim }
-// shootHeld charges a shot while held and fires it on release; passTo is a
-// one-shot {x, y} the world consumes the step it is set; aim is the shot's
-// target point ({x, y}) or null for the player's facing direction.
-import {
-  PITCH, STEP, GAME_SECONDS_PER_REAL, HALF_GAME_MINUTES, FULL_GAME_MINUTES,
-  SPEED, STAMINA, SHOOT, TACKLE, TIMING,
-} from './config.js';
+// Riverside Cup — the match simulation. Pure and DOM-free: no rendering, no
+// audio, no Math.random. Every random draw comes from the seeded RNG, so a
+// match is fully reproducible from its seed. main.js, shots.js and the
+// Node balance simulation all drive the same world through step().
 
-const BALL_R = 7;
-const PLAYER_R = 14;
+import { CFG as C } from './config.js';
+import { mulberry32, clamp, dist } from './random.js';
 
-export const PHASE_KICKOFF = 'kickoff';
-export const PHASE_PLAY = 'play';
-export const PHASE_GOAL = 'goal';
-export const PHASE_RESTART = 'restart';
-export const PHASE_HALFTIME = 'halftime';
-export const PHASE_FULLTIME = 'fulltime';
+const CY = C.pitchH / 2;
 
-const EVENT_GOAL = 'goal';
-const EVENT_SAVE = 'save';
-const EVENT_POST = 'post';
-const EVENT_BLOCK = 'block';
-const EVENT_KICK = 'kick';
-const EVENT_PASS = 'pass';
-const EVENT_TACKLE = 'tackle';
-const EVENT_WHISTLE = 'whistle';
-const EVENT_RESTART = 'restart';
-const EVENT_HALFTIME = 'halftime';
-const EVENT_FULLTIME = 'fulltime';
-export {
-  EVENT_GOAL, EVENT_SAVE, EVENT_POST, EVENT_BLOCK, EVENT_KICK, EVENT_PASS,
-  EVENT_TACKLE, EVENT_WHISTLE, EVENT_RESTART, EVENT_HALFTIME, EVENT_FULLTIME,
-};
+// Base formation spots for a team attacking +x (home, first half).
+// [GK, DF, DF, FW, FW]
+const SPOTS = [
+  [70, CY],
+  [300, 170],
+  [300, 490],
+  [520, 250],
+  [520, 410],
+];
+const KICKOFF_FW = 3; // the forward who takes the kickoff
 
-function dist(ax, ay, bx, by) {
-  return Math.hypot(ax - bx, ay - by);
-}
+export function createWorld(seed = 7) {
+  const rng = mulberry32(seed);
 
-function clamp(v, lo, hi) {
-  return v < lo ? lo : v > hi ? hi : v;
-}
-
-// Formation spots for a team attacking in direction `dir` (+1 right, -1 left).
-// Returns spots in player order: GK, DF, DF, FW, FW.
-function formation(dir) {
-  const { w, h } = PITCH;
-  const x = (fx) => (dir === 1 ? fx * w : (1 - fx) * w);
-  return [
-    { x: x(0.05), y: h / 2, role: 'gk' },
-    { x: x(0.28), y: h * 0.28, role: 'df' },
-    { x: x(0.28), y: h * 0.72, role: 'df' },
-    { x: x(0.5), y: h * 0.36, role: 'fw' },
-    { x: x(0.5), y: h * 0.64, role: 'fw' },
-  ];
-}
-
-function makePlayer(team, index, spot) {
-  return {
-    id: `${team}-${index}`,
-    team,
-    index,
-    num: index + 1,
-    role: spot.role,
-    x: spot.x,
-    y: spot.y,
-    vx: 0,
-    vy: 0,
-    face: team === 'home' ? 0 : Math.PI, // facing the opponent's goal
-    stamina: STAMINA.max,
-    sprintLock: false,
-    tackleCd: 0,
-    noTrapT: 0, // seconds this player cannot trap a loose ball (after a tackle)
-    charge: 0,
-    gkHoldT: 0, // how long the GK has held the ball
-    control: { mx: 0, my: 0, sprint: false, shootHeld: false, passTo: null, aim: null },
-  };
-}
-
-export function createWorld(rng) {
   const world = {
     rng,
-    phase: PHASE_KICKOFF,
+    seed,
+    phase: 'title', // title | play | goal | halftime | fulltime
     phaseT: 0,
+    time: 0, // real seconds of play (0..180)
     half: 1,
-    clockGame: 0, // game-seconds played
-    score: { home: 0, away: 0 },
-    attackDir: { home: 1, away: -1 }, // home attacks right in the first half
-    players: [],
-    ball: { x: PITCH.w / 2, y: PITCH.h / 2, vx: 0, vy: 0, carrier: null, lastTouch: null, shot: null },
-    stats: {
-      home: { shots: 0, onTarget: 0, possession: 0 },
-      away: { shots: 0, onTarget: 0, possession: 0 },
-    },
-    restart: null, // { kind, team, x, y, taker }
-    goalTeam: null,
-    kickoffTeam: 'home',
+    score: [0, 0],
+    freezeT: 0,
+    restart: null, // { type, team } while a restart freeze runs
     events: [],
+    players: [],
+    ball: { x: C.pitchW / 2, y: CY, vx: 0, vy: 0, carrier: -1, lastTouch: -1, lastTouchTeam: -1, passTarget: -1, passT: 0 },
+    stats: freshStats(),
+    // attack direction per team: +1 attacks the right-hand goal, -1 the left.
+    attackDir: [1, -1],
   };
 
-  function placeKickoff() {
-    const homeSpots = formation(world.attackDir.home);
-    const awaySpots = formation(world.attackDir.away);
-    world.players = [];
-    for (let i = 0; i < 5; i += 1) {
-      world.players.push(makePlayer('home', i, homeSpots[i]));
-      world.players.push(makePlayer('away', i, awaySpots[i]));
+  for (let t = 0; t < 2; t++) {
+    for (let k = 0; k < 5; k++) {
+      const role = k === 0 ? 'GK' : k <= 2 ? 'DF' : 'FW';
+      world.players.push({
+        i: t * 5 + k,
+        team: t,
+        role,
+        num: k + 1,
+        x: 0, y: 0, vx: 0, vy: 0,
+        fx: t === 0 ? 1 : -1, fy: 0,
+        stamina: C.staminaMax,
+        charge: 0,
+        tackleCd: 0,
+        stagger: 0,
+        slowT: 0,
+        diveT: 0,
+        carrierTime: 0,
+      });
     }
-    // Order players home-0..4 then away-0..4 for stable indexing.
-    world.players.sort((a, b) => (a.team === b.team ? a.index - b.index : a.team === 'home' ? -1 : 1));
-    const kicker = world.players.find((p) => p.team === world.kickoffTeam && p.role === 'fw');
-    world.ball.x = PITCH.w / 2;
-    world.ball.y = PITCH.h / 2;
-    world.ball.vx = 0;
-    world.ball.vy = 0;
-    world.ball.carrier = kicker.id;
-    world.ball.lastTouch = world.kickoffTeam;
-    world.ball.shot = null;
-    kicker.x = PITCH.w / 2 - (world.attackDir[world.kickoffTeam] === 1 ? 24 : -24);
-    kicker.y = PITCH.h / 2;
-    kicker.face = world.attackDir[world.kickoffTeam] === 1 ? 0 : Math.PI;
-    world.phase = PHASE_KICKOFF;
-    world.phaseT = 0;
   }
 
-  function goalLineX(team) {
-    return world.attackDir[team] === 1 ? PITCH.w : 0;
-  }
+  placeFormation(world, 0);
+  placeFormation(world, 1);
+  world.ball.carrier = -1;
+  return world;
+}
 
-  function ownGoalX(team) {
-    return world.attackDir[team] === 1 ? 0 : PITCH.w;
-  }
+function freshStats() {
+  return {
+    shots: [0, 0],
+    onTarget: [0, 0],
+    passes: [0, 0],
+    tackles: [0, 0],
+    saves: [0, 0],
+    corners: [0, 0],
+    possession: [0, 0], // seconds with the ball, per team
+  };
+}
 
-  function mouthTop() {
-    return PITCH.h / 2 - PITCH.goalH / 2;
+function placeFormation(world, team) {
+  const dir = world.attackDir[team];
+  for (let k = 0; k < 5; k++) {
+    const p = world.players[team * 5 + k];
+    const [bx, by] = SPOTS[k];
+    p.x = dir === 1 ? bx : C.pitchW - bx;
+    p.y = by;
+    p.vx = 0; p.vy = 0;
+    p.fx = dir; p.fy = 0;
+    p.stamina = C.staminaMax;
+    p.charge = 0; p.tackleCd = 0; p.stagger = 0; p.slowT = 0; p.diveT = 0;
+    p.carrierTime = 0;
   }
+}
 
-  function mouthBottom() {
-    return PITCH.h / 2 + PITCH.goalH / 2;
-  }
+function goalX(world, team) {
+  // The x of the goal the team attacks.
+  return world.attackDir[team] === 1 ? C.pitchW : 0;
+}
 
-  function resolveShot(onTarget) {
-    const shot = world.ball.shot;
-    if (!shot) return;
-    if (onTarget) world.stats[shot.team].onTarget += 1;
-    world.ball.shot = null;
-  }
+function ownGoalX(world, team) {
+  return world.attackDir[team] === 1 ? 0 : C.pitchW;
+}
 
-  function shoot(player, power) {
-    const aim = player.control.aim;
-    let dx;
-    let dy;
-    if (aim) {
-      dx = aim.x - player.x;
-      dy = aim.y - player.y;
-    } else {
-      dx = Math.cos(player.face);
-      dy = Math.sin(player.face);
-    }
-    const len = Math.hypot(dx, dy) || 1;
-    const speed = SPEED.shotMin + power * (SPEED.shotMax - SPEED.shotMin);
-    world.ball.vx = (dx / len) * speed;
-    world.ball.vy = (dy / len) * speed;
-    world.ball.carrier = null;
-    world.ball.lastTouch = player.team;
-    world.ball.shot = { team: player.team, t: 0 };
-    world.stats[player.team].shots += 1;
-    world.events.push({ type: EVENT_KICK, team: player.team, power });
-  }
+export function startMatch(world) {
+  world.phase = 'play';
+  world.phaseT = 0;
+  world.time = 0;
+  world.half = 1;
+  world.score = [0, 0];
+  world.stats = freshStats();
+  world.attackDir = [1, -1];
+  world.events = [];
+  kickoff(world, 0);
+  world.events.push({ type: 'whistle', kind: 'start' });
+}
 
-  function passBall(player, target) {
-    const dx = target.x - player.x;
-    const dy = target.y - player.y;
-    const len = Math.hypot(dx, dy) || 1;
-    const speed = Math.min(SPEED.pass, Math.max(240, len * 1.6));
-    world.ball.vx = (dx / len) * speed;
-    world.ball.vy = (dy / len) * speed;
-    world.ball.carrier = null;
-    world.ball.lastTouch = player.team;
-    world.ball.shot = null;
-    world.events.push({ type: EVENT_PASS, team: player.team });
-  }
+export function kickoff(world, team) {
+  placeFormation(world, team);
+  placeFormation(world, 1 - team);
+  const taker = world.players[team * 5 + KICKOFF_FW];
+  taker.x = C.pitchW / 2;
+  taker.y = CY;
+  // The other forward stands just behind the ball.
+  const mate = world.players[team * 5 + 4];
+  mate.x = C.pitchW / 2 - world.attackDir[team] * 46;
+  mate.y = CY + 56;
+  world.ball.x = C.pitchW / 2;
+  world.ball.y = CY;
+  world.ball.vx = 0; world.ball.vy = 0;
+  world.ball.carrier = taker.i;
+  world.ball.lastTouch = taker.i;
+  world.ball.lastTouchTeam = team;
+  world.ball.passTarget = -1;
+  world.freezeT = C.kickoffFreeze;
+  world.restart = null;
+}
 
-  function startRestart(kind, team, x, y) {
-    world.restart = { kind, team, x, y, taker: null };
-    world.phase = PHASE_RESTART;
-    world.phaseT = 0;
-    world.ball.x = x;
-    world.ball.y = y;
-    world.ball.vx = 0;
-    world.ball.vy = 0;
-    world.ball.carrier = null;
-    world.ball.shot = null;
-    // The taker is the nearest outfield player of the team (GK only for goal kicks).
+function doRestart(world, type, team, x, y) {
+  // Ball placed at the restart spot; the nearest outfield player (or the GK
+  // for a goal kick) takes it and play resumes after a short freeze.
+  const b = world.ball;
+  b.x = clamp(x, 30, C.pitchW - 30);
+  b.y = clamp(y, 30, C.pitchH - 30);
+  b.vx = 0; b.vy = 0; b.passTarget = -1;
+  let taker;
+  if (type === 'goalkick') {
+    taker = world.players[team * 5];
+    taker.x = ownGoalX(world, team) === 0 ? 90 : C.pitchW - 90;
+    taker.y = CY + (b.y > CY ? 60 : -60);
+    b.x = taker.x; b.y = taker.y;
+  } else {
     let best = null;
     let bestD = Infinity;
-    for (const p of world.players) {
-      if (p.team !== team) continue;
-      if (kind === 'goalkick' && p.role !== 'gk') continue;
-      if (kind !== 'goalkick' && p.role === 'gk') continue;
-      const d = dist(p.x, p.y, x, y);
-      if (d < bestD) {
-        bestD = d;
-        best = p;
-      }
+    for (let k = 1; k < 5; k++) {
+      const p = world.players[team * 5 + k];
+      const d = dist(p.x, p.y, b.x, b.y);
+      if (d < bestD) { bestD = d; best = p; }
     }
-    world.restart.taker = best ? best.id : null;
-    world.events.push({ type: EVENT_RESTART, kind, team });
+    taker = best;
+    taker.x = b.x; taker.y = b.y;
   }
+  taker.vx = 0; taker.vy = 0;
+  b.carrier = taker.i;
+  b.lastTouch = taker.i;
+  b.lastTouchTeam = team;
+  world.freezeT = 0.6;
+  world.restart = { type, team };
+  world.events.push({ type, team, x: b.x, y: b.y });
+}
 
-  function scoreGoal(team) {
-    world.score[team] += 1;
-    world.goalTeam = team;
-    resolveShot(true);
-    world.phase = PHASE_GOAL;
-    world.phaseT = 0;
-    world.ball.vx = 0;
-    world.ball.vy = 0;
-    world.events.push({ type: EVENT_GOAL, team, score: { ...world.score } });
-    world.events.push({ type: EVENT_WHISTLE, long: false });
+export function gameMinutes(world) {
+  // 180 real seconds = 90 game minutes: 1 game minute per 2 real seconds.
+  return Math.min(90, Math.floor(world.time * 0.5));
+}
+
+export function clockText(world) {
+  const m = gameMinutes(world);
+  const s = Math.floor((world.time * 0.5 - m) * 60);
+  return `${m}:${String(s).padStart(2, '0')}`;
+}
+
+export function step(world, dt, intents) {
+  world.events.length = 0;
+  if (world.phase === 'title' || world.phase === 'fulltime') return;
+  if (world.phase === 'goal') {
+    world.phaseT += dt;
+    if (world.phaseT >= C.goalCelebrate) {
+      kickoff(world, 1 - world.lastScorer);
+      world.phase = 'play';
+      world.phaseT = 0;
+    }
+    return;
   }
-
-  function endHalfOrMatch() {
-    if (world.half === 1) {
+  if (world.phase === 'halftime') {
+    world.phaseT += dt;
+    if (world.phaseT >= C.halftimePause) {
       world.half = 2;
-      world.attackDir.home *= -1;
-      world.attackDir.away *= -1;
-      world.kickoffTeam = 'away';
-      world.phase = PHASE_HALFTIME;
+      world.attackDir = [-1, 1];
+      kickoff(world, 1);
+      world.phase = 'play';
       world.phaseT = 0;
-      world.events.push({ type: EVENT_HALFTIME });
-      world.events.push({ type: EVENT_WHISTLE, long: true });
-    } else {
-      world.phase = PHASE_FULLTIME;
-      world.phaseT = 0;
-      world.events.push({ type: EVENT_FULLTIME });
-      world.events.push({ type: EVENT_WHISTLE, long: true });
+      world.events.push({ type: 'whistle', kind: 'start' });
     }
+    return;
   }
 
-  function stepPlay(dt) {
-    // Clock runs only while the ball is live.
-    world.clockGame += dt * GAME_SECONDS_PER_REAL;
-    const halfEnd = world.half === 1 ? HALF_GAME_MINUTES * 60 : FULL_GAME_MINUTES * 60;
-    if (world.clockGame >= halfEnd) {
-      world.clockGame = halfEnd;
-      endHalfOrMatch();
-      return;
+  // ---- play ----
+  world.time += dt;
+  world.phaseT += dt;
+  const b = world.ball;
+
+  if (world.freezeT > 0) world.freezeT -= dt;
+
+  // Possession clock.
+  if (b.carrier >= 0) world.stats.possession[world.players[b.carrier].team] += dt;
+
+  for (const p of world.players) {
+    if (p.tackleCd > 0) p.tackleCd -= dt;
+    if (p.stagger > 0) p.stagger -= dt;
+    if (p.slowT > 0) p.slowT -= dt;
+    if (p.diveT > 0) p.diveT -= dt;
+    if (b.carrier === p.i) p.carrierTime += dt;
+    else p.carrierTime = 0;
+  }
+  if (b.passT > 0) { b.passT -= dt; if (b.passT <= 0) b.passTarget = -1; }
+
+  const frozen = world.freezeT > 0;
+
+  for (const p of world.players) {
+    const it = intents[p.i] || {};
+    const isCarrier = b.carrier === p.i;
+    const wantSprint = !!it.sprint && p.stamina > (p.slowT > 0 ? 1e9 : C.staminaMinSprint);
+    let speed = C.runSpeed;
+    if (wantSprint && p.stamina > 0) speed = C.sprintSpeed;
+    if (isCarrier) speed *= C.carrySpeedMul;
+    if (p.slowT > 0) speed *= 0.5;
+    if (p.diveT > 0) speed = C.gkDiveSpeed;
+
+    let mx = 0, my = 0;
+    if (!frozen && p.stagger <= 0) {
+      mx = it.mx || 0; my = it.my || 0;
+      const len = Math.hypot(mx, my);
+      if (len > 1) { mx /= len; my /= len; }
     }
+    if (p.diveT > 0) {
+      // A diving GK flies toward the dive point, ignoring the stick. The
+      // direction lives on the player: the intents array is rebuilt every
+      // tick, so a direction stored there would be lost after one tick.
+      mx = p.diveX ?? 0; my = p.diveY ?? 0;
+      const len = Math.hypot(mx, my) || 1;
+      mx /= len; my /= len;
+    }
+    p.vx += mx * C.accel * dt;
+    p.vy += my * C.accel * dt;
+    const damp = Math.exp(-C.friction * dt);
+    p.vx *= damp; p.vy *= damp;
+    const sp = Math.hypot(p.vx, p.vy);
+    if (sp > speed) { p.vx = (p.vx / sp) * speed; p.vy = (p.vy / sp) * speed; }
+    p.x = clamp(p.x + p.vx * dt, C.playerR, C.pitchW - C.playerR);
+    p.y = clamp(p.y + p.vy * dt, C.playerR, C.pitchH - C.playerR);
+    if (sp > 20) { p.fx = p.vx / sp; p.fy = p.vy / sp; }
 
-    const carrier = world.players.find((p) => p.id === world.ball.carrier) || null;
+    if (wantSprint && sp > 40) p.stamina = Math.max(0, p.stamina - C.staminaDrain * dt);
+    else p.stamina = Math.min(C.staminaMax, p.stamina + C.staminaRegen * dt);
 
-    // --- players: movement, stamina, charge, actions ---
-    for (const p of world.players) {
-      const c = p.control;
-      const hasBall = carrier === p;
-      if (p.tackleCd > 0) p.tackleCd -= dt;
-      if (p.noTrapT > 0) p.noTrapT -= dt;
-
-      let mx = c.mx || 0;
-      let my = c.my || 0;
-      const mag = Math.hypot(mx, my);
-      if (mag > 1) {
-        mx /= mag;
-        my /= mag;
-      }
-      const wantSprint = !!c.sprint && !p.sprintLock && p.stamina > 0;
-      if (wantSprint && mag > 0.1) p.stamina = Math.max(0, p.stamina - STAMINA.drainPerSec * dt);
-      else p.stamina = Math.min(STAMINA.max, p.stamina + STAMINA.regenPerSec * dt);
-      if (p.stamina <= STAMINA.lockoutBelow) p.sprintLock = true;
-      if (p.sprintLock && p.stamina >= STAMINA.lockoutUntil) p.sprintLock = false;
-
-      let speed = hasBall ? SPEED.dribble : SPEED.walk;
-      if (wantSprint && mag > 0.1) speed = SPEED.sprint;
-      if (p.role === 'gk' && !hasBall) speed = SPEED.gk;
-      p.vx = mx * speed;
-      p.vy = my * speed;
-      p.x = clamp(p.x + p.vx * dt, PLAYER_R, PITCH.w - PLAYER_R);
-      p.y = clamp(p.y + p.vy * dt, PLAYER_R, PITCH.h - PLAYER_R);
-      if (mag > 0.1) p.face = Math.atan2(my, mx);
-
-      // Shot charging: hold to charge, release to fire.
-      if (hasBall) {
-        if (c.shootHeld) {
-          p.charge = Math.min(1, p.charge + SHOOT.chargePerSec * dt);
-        } else if (p.charge >= SHOOT.minCharge) {
-          const power = p.charge;
-          p.charge = 0;
-          shoot(p, power);
-        } else {
-          p.charge = 0;
-        }
-        if (c.passTo) {
-          passBall(p, c.passTo);
-          c.passTo = null;
-        }
+    // ---- shooting: hold Space to charge, release to shoot ----
+    if (isCarrier && !frozen) {
+      if (it.shoot) {
+        p.charge = Math.min(1, p.charge + dt / C.shootChargeTime);
+      } else if (p.charge > 0.12) {
+        shoot(world, p, it.aimY ?? 0);
+        p.charge = 0;
       } else {
         p.charge = 0;
-        c.passTo = null;
       }
-      if (p.role === 'gk' && hasBall) p.gkHoldT += dt;
-      else p.gkHoldT = 0;
-    }
-
-    // The goalkeeper clears on its own if it holds the ball too long.
-    const gkWithBall = world.players.find((p) => p.role === 'gk' && world.ball.carrier === p.id);
-    if (gkWithBall && gkWithBall.gkHoldT > 1.5) {
-      const dir = world.attackDir[gkWithBall.team];
-      passBall(gkWithBall, {
-        x: clamp(gkWithBall.x + dir * 420, 60, PITCH.w - 60),
-        y: PITCH.h / 2 + (rng.next() - 0.5) * 220,
-      });
-      gkWithBall.gkHoldT = 0;
-    }
-
-    // --- ball: glued to the carrier, or free physics ---
-    if (world.ball.carrier) {
-      const p = world.players.find((q) => q.id === world.ball.carrier);
-      if (p) {
-        world.ball.x = p.x + Math.cos(p.face) * (PLAYER_R + BALL_R + 1);
-        world.ball.y = p.y + Math.sin(p.face) * (PLAYER_R + BALL_R + 1);
-        world.ball.vx = 0;
-        world.ball.vy = 0;
-        world.stats[p.team].possession += dt;
-      } else {
-        world.ball.carrier = null;
+      // ---- passing ----
+      if (it.pass) passBall(world, p, it);
+      // ---- GK clearance ----
+      if (p.role === 'GK' && it.clear && p.carrierTime > 0.3) {
+        const dir = world.attackDir[p.team];
+        b.carrier = -1;
+        b.vx = dir * 640;
+        b.vy = (world.rng() - 0.5) * 420;
+        b.lastTouch = p.i; b.lastTouchTeam = p.team;
+        world.events.push({ type: 'kick', x: p.x, y: p.y });
       }
-    } else {
-      const b = world.ball;
-      const decay = Math.pow(SPEED.ballFriction, dt);
-      b.vx *= decay;
-      b.vy *= decay;
-      b.x += b.vx * dt;
-      b.y += b.vy * dt;
-      const speed = Math.hypot(b.vx, b.vy);
-
-      // Posts: bounce off with a clang.
-      for (const gx of [0, PITCH.w]) {
-        for (const gy of [mouthTop(), mouthBottom()]) {
-          const d = dist(b.x, b.y, gx, gy);
-          if (d < PITCH.postR + BALL_R && d > 0.01) {
-            const nx = (b.x - gx) / d;
-            const ny = (b.y - gy) / d;
-            const dot = b.vx * nx + b.vy * ny;
-            if (dot < 0) {
-              b.vx -= 2 * dot * nx;
-              b.vy -= 2 * dot * ny;
-              b.vx *= 0.55;
-              b.vy *= 0.55;
-              resolveShot(true);
-              world.events.push({ type: EVENT_POST, x: gx, y: gy });
-            }
-          }
-        }
-      }
-
-      // Goalkeeper save: a fast ball close to the GK is caught.
-      for (const p of world.players) {
-        if (p.role !== 'gk' || p.noTrapT > 0) continue;
-        const d = dist(b.x, b.y, p.x, p.y);
-        const towardGoal = world.attackDir[p.team] === 1 ? b.vx < 0 : b.vx > 0;
-        if (d < 30 && (speed < 300 || towardGoal)) {
-          if (b.shot && speed > 300) {
-            resolveShot(true);
-            world.events.push({ type: EVENT_SAVE, team: p.team });
-          } else {
-            resolveShot(false);
-          }
-          b.carrier = p.id;
-          b.vx = 0;
-          b.vy = 0;
-          b.lastTouch = p.team;
-          p.gkHoldT = 0;
-          break;
-        }
-      }
-
-      // Outfield trap / block. A teammate's pass can be trapped at speed;
-      // an opponent's shot can only be blocked. A player staggered by a
-      // tackle cannot trap the ball until the stagger wears off. When
-      // several players can reach a loose ball, the NEAREST takes it —
-      // taking the first in array order would hand every contested ball to
-      // the home team, whose players are listed first.
-      if (!world.ball.carrier) {
-        let best = null;
-        let bestD = Infinity;
-        for (const p of world.players) {
-          if (p.role === 'gk' || p.noTrapT > 0) continue;
-          const d = dist(b.x, b.y, p.x, p.y);
-          if (d < PLAYER_R + BALL_R + 2 && d < bestD) {
-            bestD = d;
-            best = p;
-          }
-        }
-        const p = best;
-        if (p) {
-          const d = bestD;
-          const trapSpeed = world.ball.lastTouch === p.team ? 470 : 300;
-          if (speed < trapSpeed) {
-            b.carrier = p.id;
-            b.vx = 0;
-            b.vy = 0;
-            b.lastTouch = p.team;
-            resolveShot(false);
-          } else {
-            // A shot blocked by an outfield body.
-            const nx = (b.x - p.x) / (d || 1);
-            const ny = (b.y - p.y) / (d || 1);
-            b.vx = nx * 130 + (rng.next() - 0.5) * 90;
-            b.vy = ny * 130 + (rng.next() - 0.5) * 90;
-            resolveShot(false);
-            world.events.push({ type: EVENT_BLOCK, team: p.team });
-          }
-        }
-      }
-
-      // A shot that has run its course without reaching the goal is off target.
-      if (b.shot) {
-        b.shot.t += dt;
-        if (b.shot.t > 3) resolveShot(false);
-      }
-
-      // Out of bounds.
-      if (!world.ball.carrier) {
-        if (b.y < 0 || b.y > PITCH.h) {
-          const team = b.lastTouch === 'home' ? 'away' : 'home';
-          resolveShot(false);
-          startRestart('throw', team, clamp(b.x, 30, PITCH.w - 30), b.y < 0 ? 8 : PITCH.h - 8);
-          return;
-        }
-        if (b.x < 0 || b.x > PITCH.w) {
-          const crossedRight = b.x > PITCH.w;
-          const inMouth = b.y > mouthTop() && b.y < mouthBottom();
-          if (inMouth) {
-            const scoring = crossedRight
-              ? (world.attackDir.home === 1 ? 'home' : 'away')
-              : (world.attackDir.home === 1 ? 'away' : 'home');
-            scoreGoal(scoring);
-            return;
-          }
-          // Behind the goal line but outside the mouth.
-          resolveShot(false);
-          const attacking = crossedRight
-            ? (world.attackDir.home === 1 ? 'home' : 'away')
-            : (world.attackDir.home === 1 ? 'away' : 'home');
-          if (b.lastTouch === attacking) {
-            // Attacker touched it last: goal kick for the defenders.
-            const def = attacking === 'home' ? 'away' : 'home';
-            startRestart('goalkick', def, ownGoalX(def) === 0 ? 70 : PITCH.w - 70, PITCH.h / 2);
-          } else {
-            // Defender touched it last: corner for the attackers.
-            const cx = crossedRight ? PITCH.w - 12 : 12;
-            const cy = b.y < PITCH.h / 2 ? 12 : PITCH.h - 12;
-            startRestart('corner', attacking, cx, cy);
-          }
-          return;
-        }
-      }
-    }
-
-    // --- tackles: a defender close to the carrier pokes the ball loose ---
-    if (world.ball.carrier) {
-      const c = world.players.find((p) => p.id === world.ball.carrier);
-      if (c) {
-        for (const p of world.players) {
-          if (p.team === c.team || p.tackleCd > 0) continue;
-          if (dist(p.x, p.y, c.x, c.y) < TACKLE.range) {
-            p.tackleCd = TACKLE.cooldown;
-            // Poke the ball sideways, away from the tackler — never straight
-            // back to the carrier's feet — and stagger the carrier so the
-            // tackle actually takes the ball sometimes.
-            const away = Math.atan2(c.y - p.y, c.x - p.x)
-              + (rng.next() < 0.5 ? 1 : -1) * (0.9 + rng.next() * 0.6);
-            c.noTrapT = TACKLE.stagger;
-            world.ball.carrier = null;
-            world.ball.vx = Math.cos(away) * TACKLE.looseSpeed;
-            world.ball.vy = Math.sin(away) * TACKLE.looseSpeed;
-            world.ball.lastTouch = p.team;
-            world.ball.shot = null;
-            world.events.push({ type: EVENT_TACKLE, team: p.team });
-            break;
-          }
-        }
-      }
+    } else if (p.charge > 0) {
+      p.charge = 0;
     }
   }
 
-  function stepFreeze(dt, spots) {
-    // During a stoppage players drift back toward their spots; the ball waits.
+  // ---- tackles: a defender close to the carrier tries to win the ball ----
+  if (!frozen) {
     for (const p of world.players) {
-      const s = spots[p.team][p.index];
-      p.x += (s.x - p.x) * Math.min(1, dt * 2.2);
-      p.y += (s.y - p.y) * Math.min(1, dt * 2.2);
-      p.vx = 0;
-      p.vy = 0;
+      if (b.carrier < 0 || b.carrier === p.i) continue;
+      const c = world.players[b.carrier];
+      if (p.team === c.team) continue;
+      if (p.tackleCd > 0 || p.stagger > 0) continue;
+      if (dist(p.x, p.y, c.x, c.y) > C.tackleRange) continue;
+      p.tackleCd = C.tackleCooldown;
+      world.stats.tackles[p.team]++;
+      if (world.rng() < C.tackleSuccess) {
+        // The ball pops loose sideways and the carrier is staggered, so they
+        // cannot instantly trap it again.
+        const dx = c.x - p.x, dy = c.y - p.y;
+        const len = Math.hypot(dx, dy) || 1;
+        const side = world.rng() < 0.5 ? 1 : -1;
+        const px = -dy / len * side, py = dx / len * side;
+        b.carrier = -1;
+        b.vx = px * C.tacklePopSpeed + dx / len * 60;
+        b.vy = py * C.tacklePopSpeed + dy / len * 60;
+        b.x = c.x + px * 18; b.y = c.y + py * 18;
+        b.lastTouch = p.i; b.lastTouchTeam = p.team;
+        c.stagger = C.carrierStagger;
+        world.events.push({ type: 'tackle', x: c.x, y: c.y, team: p.team });
+      } else {
+        p.slowT = C.tackleStumble;
+      }
     }
   }
 
-  function spotsFor(team) {
-    return { home: formation(world.attackDir.home), away: formation(world.attackDir.away) }[team];
-  }
-
-  function allSpots() {
-    return { home: formation(world.attackDir.home), away: formation(world.attackDir.away) };
-  }
-
-  function step(dt) {
-    world.events = [];
-    world.phaseT += dt;
-    switch (world.phase) {
-      case PHASE_KICKOFF: {
-        stepFreeze(dt, allSpots());
-        // Keep the kicker glued to the ball at the centre spot.
-        const kicker = world.players.find((p) => p.id === world.ball.carrier);
-        if (kicker) {
-          kicker.x = PITCH.w / 2 - (world.attackDir[world.kickoffTeam] === 1 ? 24 : -24);
-          kicker.y = PITCH.h / 2;
-          world.ball.x = PITCH.w / 2;
-          world.ball.y = PITCH.h / 2;
-        }
-        if (world.phaseT >= TIMING.kickoffFreeze) {
-          world.phase = PHASE_PLAY;
-          world.phaseT = 0;
-          world.events.push({ type: EVENT_WHISTLE, long: false });
-        }
-        break;
-      }
-      case PHASE_PLAY:
-        stepPlay(dt);
-        break;
-      case PHASE_GOAL: {
-        // The ball stays in the net; players celebrate in place.
-        if (world.phaseT >= TIMING.goalCelebrate) {
-          world.kickoffTeam = world.goalTeam === 'home' ? 'away' : 'home';
-          placeKickoff();
-        }
-        break;
-      }
-      case PHASE_RESTART: {
-        stepFreeze(dt, allSpots());
-        const r = world.restart;
-        if (r) {
-          const taker = world.players.find((p) => p.id === r.taker);
-          if (taker) {
-            taker.x += (r.x - taker.x) * Math.min(1, dt * 3);
-            taker.y += (r.y - taker.y) * Math.min(1, dt * 3);
-          }
-          world.ball.x = r.x;
-          world.ball.y = r.y;
-        }
-        if (world.phaseT >= TIMING.restartFreeze) {
-          if (r && r.taker) {
-            world.ball.carrier = r.taker;
-            world.ball.lastTouch = r.team;
-          }
-          world.restart = null;
-          world.phase = PHASE_PLAY;
-          world.phaseT = 0;
-        }
-        break;
-      }
-      case PHASE_HALFTIME: {
-        stepFreeze(dt, allSpots());
-        if (world.phaseT >= TIMING.halftime) {
-          placeKickoff();
-        }
-        break;
-      }
-      case PHASE_FULLTIME:
-        break;
-      default:
-        break;
+  // ---- GK dives: a keeper reads a fast ball heading for their goal ----
+  if (!frozen && b.carrier < 0) {
+    for (let t = 0; t < 2; t++) {
+      const gk = world.players[t * 5];
+      if (gk.diveT > 0) continue;
+      const gx = ownGoalX(world, t);
+      const toGoal = gx === 0 ? -b.vx : b.vx;
+      if (toGoal < 380) continue;
+      const tLine = Math.abs((gx - b.x) / b.vx);
+      if (tLine > 0.8 || tLine <= 0) continue;
+      const crossY = b.y + b.vy * tLine;
+      if (Math.abs(crossY - CY) > C.goalHalf + 55) continue;
+      gk.diveT = C.gkDiveTime;
+      const dx = gx - gk.x, dy = crossY - gk.y;
+      const len = Math.hypot(dx, dy) || 1;
+      gk.diveX = dx / len;
+      gk.diveY = dy / len;
+      gk.vx = gk.diveX * C.gkDiveSpeed;
+      gk.vy = gk.diveY * C.gkDiveSpeed;
     }
-    return world.events;
   }
 
-  function reset() {
-    world.phase = PHASE_KICKOFF;
+  // ---- ball: glued dribble or free flight ----
+  if (b.carrier >= 0) {
+    const c = world.players[b.carrier];
+    b.x = c.x + c.fx * C.dribbleDist;
+    b.y = c.y + c.fy * C.dribbleDist;
+    b.vx = 0; b.vy = 0;
+  } else {
+    b.x += b.vx * dt;
+    b.y += b.vy * dt;
+    const damp = Math.exp(-C.ballFriction * dt);
+    b.vx *= damp; b.vy *= damp;
+    if (Math.hypot(b.vx, b.vy) < 8) { b.vx = 0; b.vy = 0; }
+
+    // Posts: the ball clangs off them and bounces back.
+    for (const px of [0, C.pitchW]) {
+      for (const py of [CY - C.goalHalf, CY + C.goalHalf]) {
+        const d = dist(b.x, b.y, px, py);
+        const minD = C.postR + C.ballR;
+        if (d < minD && d > 0.01) {
+          const nx = (b.x - px) / d, ny = (b.y - py) / d;
+          const dot = b.vx * nx + b.vy * ny;
+          if (dot < 0) {
+            b.vx = (b.vx - 2 * dot * nx) * 0.55;
+            b.vy = (b.vy - 2 * dot * ny) * 0.55;
+            b.x = px + nx * (minD + 1);
+            b.y = py + ny * (minD + 1);
+            world.events.push({ type: 'post', x: px, y: py });
+          }
+        }
+      }
+    }
+
+    // Goal or out of bounds.
+    if (b.x < -C.ballR || b.x > C.pitchW + C.ballR) {
+      const attacking = b.x > C.pitchW / 2 ? 0 : 1; // team attacking that end
+      const scoredTeam = b.x < 0 ? 1 : 0; // team whose goal this is NOT
+      const inMouth = Math.abs(b.y - CY) < C.goalHalf - 2;
+      if (inMouth) {
+        const scorer = b.x < 0 ? 1 : 0;
+        onGoal(world, scorer);
+      } else {
+        // Last touch decides: defender's touch = corner, attacker's = goal kick.
+        const defending = b.x < 0 ? 0 : 1;
+        if (b.lastTouchTeam === defending) {
+          world.stats.corners[1 - defending]++;
+          doRestart(world, 'corner', 1 - defending, b.x < 0 ? 26 : C.pitchW - 26, b.y < CY ? 26 : C.pitchH - 26);
+        } else {
+          doRestart(world, 'goalkick', defending, 0, b.y);
+        }
+      }
+    } else if (b.y < -C.ballR || b.y > C.pitchH + C.ballR) {
+      const team = 1 - b.lastTouchTeam; // throw to the other team
+      doRestart(world, 'throw', team, b.x, b.y < 0 ? 24 : C.pitchH - 24);
+    }
+
+    // ---- trapping: the NEAREST player inside range takes a loose ball ----
+    if (b.carrier < 0 && world.phase === 'play') {
+      const speed = Math.hypot(b.vx, b.vy);
+      let best = null;
+      let bestD = Infinity;
+      for (const p of world.players) {
+        if (p.stagger > 0) continue;
+        // A fast ball can only be stopped by its intended receiver or by a
+        // diving keeper throwing themselves at it.
+        const divingGk = p.role === 'GK' && p.diveT > 0;
+        if (speed >= C.trapBallSpeed && b.passTarget !== p.i && !divingGk) continue;
+        // A diving keeper reaches further than a standing player.
+        const range = p.role === 'GK' && p.diveT > 0 ? C.gkCatchRange : C.trapRange;
+        const d = dist(p.x, p.y, b.x, b.y);
+        if (d < range && d < bestD) { bestD = d; best = p; }
+      }
+      if (best) {
+        const wasShot = speed > 380;
+        b.carrier = best.i;
+        b.vx = 0; b.vy = 0;
+        b.lastTouch = best.i; b.lastTouchTeam = best.team;
+        b.passTarget = -1;
+        if (wasShot && best.role === 'GK') {
+          world.stats.saves[best.team]++;
+          world.events.push({ type: 'save', x: b.x, y: b.y, team: best.team });
+        } else {
+          world.events.push({ type: 'trap', x: b.x, y: b.y, team: best.team });
+        }
+      }
+    }
+  }
+
+  // ---- half time / full time ----
+  if (world.half === 1 && world.time >= C.halfSeconds) {
+    world.phase = 'halftime';
     world.phaseT = 0;
-    world.half = 1;
-    world.clockGame = 0;
-    world.score = { home: 0, away: 0 };
-    world.attackDir = { home: 1, away: -1 };
-    world.stats = {
-      home: { shots: 0, onTarget: 0, possession: 0 },
-      away: { shots: 0, onTarget: 0, possession: 0 },
-    };
-    world.restart = null;
-    world.goalTeam = null;
-    world.kickoffTeam = 'home';
-    world.events = [];
-    placeKickoff();
+    world.events.push({ type: 'whistle', kind: 'half' });
+  } else if (world.time >= C.matchSeconds) {
+    world.phase = 'fulltime';
+    world.phaseT = 0;
+    world.events.push({ type: 'whistle', kind: 'full' });
   }
+}
 
-  reset();
+function onGoal(world, scorer) {
+  world.score[scorer]++;
+  world.lastScorer = scorer;
+  world.phase = 'goal';
+  world.phaseT = 0;
+  world.ball.vx = 0; world.ball.vy = 0;
+  world.ball.carrier = -1;
+  world.events.push({ type: 'goal', team: scorer, score: [...world.score] });
+}
 
-  return {
-    state: world,
-    step,
-    reset,
-    formation,
-    goalLineX,
-    ownGoalX,
-    mouthTop,
-    mouthBottom,
-    placeKickoff,
-  };
+function shoot(world, p, aimY) {
+  const b = world.ball;
+  const gx = goalX(world, p.team);
+  const power = C.shootMinPower + (C.shootMaxPower - C.shootMinPower) * p.charge;
+  const wobble = (world.rng() * 2 - 1) * C.shootWobble;
+  const ty = CY + clamp(aimY, -1, 1) * (C.goalHalf - 14) + wobble;
+  const dx = gx - p.x, dy = ty - p.y;
+  const len = Math.hypot(dx, dy) || 1;
+  b.carrier = -1;
+  b.vx = (dx / len) * power;
+  b.vy = (dy / len) * power;
+  b.lastTouch = p.i; b.lastTouchTeam = p.team;
+  b.passTarget = -1;
+  world.stats.shots[p.team]++;
+  if (Math.abs(ty - CY) < C.goalHalf) world.stats.onTarget[p.team]++;
+  world.events.push({ type: 'shoot', x: p.x, y: p.y, team: p.team });
+}
+
+function passBall(world, p, it) {
+  const b = world.ball;
+  // Pick the best teammate: the named target, else the one best aligned
+  // with the requested direction and most open.
+  let target = null;
+  if (it.passTo != null && it.passTo >= 0) {
+    const cand = world.players[it.passTo];
+    if (cand && cand.team === p.team && cand.i !== p.i) target = cand;
+  }
+  if (!target) {
+    const dx = (it.passX ?? p.fx) - p.x;
+    const dy = (it.passY ?? p.fy) - p.y;
+    const dl = Math.hypot(dx, dy) || 1;
+    let bestScore = -Infinity;
+    for (const q of world.players) {
+      if (q.team !== p.team || q.i === p.i) continue;
+      const qdx = q.x - p.x, qdy = q.y - p.y;
+      const ql = Math.hypot(qdx, qdy) || 1;
+      const align = (qdx * dx + qdy * dy) / (ql * dl);
+      let pressure = Infinity;
+      for (const o of world.players) {
+        if (o.team === p.team) continue;
+        pressure = Math.min(pressure, dist(o.x, o.y, q.x, q.y));
+      }
+      const score = align * 2 + Math.min(pressure, 120) / 120 - ql / 1200;
+      if (score > bestScore) { bestScore = score; target = q; }
+    }
+  }
+  if (!target) return;
+  const leadX = target.x + target.vx * C.passLead;
+  const leadY = target.y + target.vy * C.passLead;
+  const dx = leadX - p.x, dy = leadY - p.y;
+  const len = Math.hypot(dx, dy) || 1;
+  b.carrier = -1;
+  b.vx = (dx / len) * C.passSpeed;
+  b.vy = (dy / len) * C.passSpeed;
+  b.lastTouch = p.i; b.lastTouchTeam = p.team;
+  b.passTarget = target.i;
+  b.passT = 1.2;
+  world.stats.passes[p.team]++;
+  world.events.push({ type: 'pass', x: p.x, y: p.y, team: p.team });
 }

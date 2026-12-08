@@ -1,337 +1,183 @@
-// Boot and the one loop: input is read every frame, the world advances in
-// fixed 1/60 s steps (several in a slow frame, none in a fast one), and the
-// renderer paints what is there. The match moves between title, play, goal,
-// halftime, restart and full time; P pauses, M mutes, Enter starts or replays.
-//
-// ?seed=N fixes the match. ?shot=start|play|goal|end (with &seed=N) stages
-// that scene instead of running the loop, paints it twice and sets
-// window.__shotReady for a screenshot.
-import { STEP, TEAMS } from './config.js';
-import { createRandom } from './random.js';
-import { createWorld } from './world.js';
-import {
-  EVENT_GOAL, EVENT_KICK, EVENT_PASS, EVENT_POST, EVENT_SAVE, EVENT_TACKLE,
-  EVENT_WHISTLE, EVENT_RESTART, EVENT_HALFTIME, EVENT_FULLTIME,
-  PHASE_FULLTIME, PHASE_GOAL, PHASE_HALFTIME, PHASE_PLAY, PHASE_RESTART,
-} from './world.js';
-import { createAI } from './ai.js';
+// Riverside Cup — the browser entry point: the animation loop, the human
+// player's intent, the pause/mute keys, and the `window.__riversideCup`
+// handle the play test and the screenshot driver use.
+
+import { CFG as C } from './config.js';
+import { createWorld, startMatch, step } from './world.js';
+import { aiIntents } from './ai.js';
+import { createRenderer, VIEW_W, VIEW_H, screenToPitch } from './render.js';
 import { createAudio } from './audio.js';
-import {
-  ACTION_CONFIRM, ACTION_MUTE, ACTION_PASS, ACTION_PAUSE, createInput,
-} from './input.js';
-import {
-  createRenderer, SCREEN_FULLTIME, SCREEN_GOAL, SCREEN_HALFTIME,
-  SCREEN_PAUSED, SCREEN_PLAY, SCREEN_TITLE,
-} from './render.js';
+import { createInput, readIntent, consumeEdges } from './input.js';
 import { stageShot } from './shots.js';
 
-const MAX_FRAME = 0.25;
-
-const params = new URLSearchParams(window.location.search);
-const shot = params.get('shot');
-const seedParam = Number.parseInt(params.get('seed') ?? '', 10);
-const seed = Number.isInteger(seedParam) ? seedParam : Math.floor(Math.random() * 4294967296);
-
 const canvas = document.getElementById('game');
-const status = document.getElementById('status');
-const world = createWorld(createRandom(seed));
-const ai = createAI(createRandom(seed + 1));
-const audio = createAudio();
+canvas.width = VIEW_W;
+canvas.height = VIEW_H;
+const statusEl = document.getElementById('status');
+
+const params = new URLSearchParams(location.search);
+const seed = Number(params.get('seed') || 7);
+const shot = params.get('shot');
+
+const world = createWorld(seed);
 const renderer = createRenderer(canvas);
-const state = world.state;
+const audio = createAudio();
+const input = createInput(canvas);
+input.ensureAudio = () => audio.ensure();
 
-let screen = SCREEN_TITLE;
-let paused = false;
-let started = false;
-let crowdEnergy = 0;
-let crowdUntil = 0;
-let banner = null;
-let restartLabel = null;
-let selectedId = null;
+const view = {
+  controlled: 3, // the home forward who takes the kickoff
+  paused: false,
+  muted: false,
+};
 
-function teamName(team) {
-  return team === 'home' ? TEAMS.home.name : TEAMS.away.name;
+let lastStatus = '';
+
+if (shot) {
+  stageShot(world, shot, seed);
+  if (world.phase === 'play') view.controlled = pickControlled(world);
+} else {
+  world.phase = 'title';
 }
 
-function restartText(kind, team) {
-  const label = { throw: 'Throw-in', goalkick: 'Goal kick', corner: 'Corner', kickoff: 'Kick-off' }[kind] || kind;
-  return `${label} — ${teamName(team)}`;
-}
-
-function announce(message) {
-  status.textContent = message;
-}
-
-function nearestHomeOutfield() {
-  let best = null;
+// The human drives the home outfield player nearest the ball; the choice
+// follows the ball, and never jumps while the player has the ball.
+function pickControlled(w) {
+  const b = w.ball;
+  if (b.carrier >= 0 && world.players[b.carrier].team === 0) return b.carrier;
+  let best = 3;
   let bestD = Infinity;
-  for (const p of state.players) {
-    if (p.team !== 'home' || p.role === 'gk') continue;
-    const d = Math.hypot(p.x - state.ball.x, p.y - state.ball.y);
-    if (d < bestD) {
-      bestD = d;
-      best = p;
-    }
+  for (const p of w.players) {
+    if (p.team !== 0 || p.role === 'GK') continue;
+    const d = Math.hypot(p.x - b.x, p.y - b.y);
+    if (d < bestD) { bestD = d; best = p.i; }
   }
+  // Let the keeper take over only when the ball is right on top of them.
+  const gk = w.players[0];
+  if (Math.hypot(gk.x - b.x, gk.y - b.y) < 70) return 0;
   return best;
 }
 
-// The human always controls the home player on the ball — or, when the ball
-// is loose, the nearest home outfield player to it.
-function reselect() {
-  const carrier = state.players.find((p) => p.id === state.ball.carrier);
-  if (carrier && carrier.team === 'home' && carrier.role !== 'gk') {
-    selectedId = carrier.id;
-    return;
+function humanIntent() {
+  const it = readIntent(input);
+  // A click during play is a pass toward the clicked spot.
+  if (input.click && world.phase === 'play' && !view.paused) {
+    const rect = canvas.getBoundingClientRect();
+    const sx = (input.click.x / rect.width) * VIEW_W;
+    const sy = (input.click.y / rect.height) * VIEW_H;
+    const pt = screenToPitch(sx, sy);
+    it.pass = true;
+    it.passX = pt.x;
+    it.passY = pt.y;
   }
-  const near = nearestHomeOutfield();
-  if (near) selectedId = near.id;
+  return it;
 }
 
-function handleEvents(events) {
-  for (const e of events) {
-    if (e.type === EVENT_GOAL) {
-      audio.cheer();
-      audio.whistle(false);
-      renderer.celebrate();
-      crowdEnergy = 1;
-      crowdUntil = performance.now() + 2600;
-      banner = `${teamName(e.team)} score!  ${e.score.home} - ${e.score.away}`;
-      screen = SCREEN_GOAL;
-      announce(`Goal! ${teamName(e.team)} score. ${e.score.home} - ${e.score.away}.`);
-    } else if (e.type === EVENT_KICK) {
-      audio.kick(e.power || 0.5);
-    } else if (e.type === EVENT_PASS) {
-      audio.pass();
-    } else if (e.type === EVENT_POST) {
-      audio.post();
-      announce('Off the post!');
-    } else if (e.type === EVENT_SAVE) {
-      announce('Saved by the keeper!');
-    } else if (e.type === EVENT_TACKLE) {
-      audio.kick(0.2);
-    } else if (e.type === EVENT_WHISTLE) {
-      audio.whistle(e.long);
-    } else if (e.type === EVENT_RESTART) {
-      restartLabel = restartText(e.kind, e.team);
-      announce(restartLabel);
-    } else if (e.type === EVENT_HALFTIME) {
-      screen = SCREEN_HALFTIME;
-      announce(`Half time. ${state.score.home} - ${state.score.away}.`);
-    } else if (e.type === EVENT_FULLTIME) {
-      screen = SCREEN_FULLTIME;
-      const winner = state.score.home > state.score.away
-        ? `${TEAMS.home.name} win`
-        : state.score.away > state.score.home
-          ? `${TEAMS.away.name} win`
-          : 'A draw';
-      announce(`Full time. ${state.score.home} - ${state.score.away}. ${winner}. Press Enter to play again.`);
-    }
+function playEventSounds() {
+  for (const ev of world.events) {
+    if (ev.type === 'goal') { audio.cheer(true); audio.whistle('start'); }
+    else if (ev.type === 'post') audio.post();
+    else if (ev.type === 'shoot') audio.kick();
+    else if (ev.type === 'pass') audio.pass();
+    else if (ev.type === 'tackle') audio.tackle();
+    else if (ev.type === 'save') audio.cheer(false);
+    else if (ev.type === 'whistle') audio.whistle(ev.kind);
   }
 }
 
-function runShot(name) {
-  const staged = stageShot(name, world, ai);
-  if (staged.screen === SCREEN_GOAL) {
-    banner = staged.banner;
-    renderer.celebrate();
-    crowdEnergy = 1;
+function updateStatus() {
+  const text = world.phase === 'title'
+    ? 'Riverside Cup. Press Enter to kick off.'
+    : world.phase === 'fulltime'
+      ? `Full time. Riverside FC ${world.score[0]}, Northgate ${world.score[1]}. Press Enter to play again.`
+      : `Riverside FC ${world.score[0]}, Northgate ${world.score[1]}. ${Math.floor(world.time * 0.5)} minutes played.`;
+  if (text !== lastStatus) {
+    lastStatus = text;
+    statusEl.textContent = text;
   }
-  let painted = 0;
-  function paint() {
-    renderer.draw(state, staged.screen, {
-      selectedId: null,
-      crowdEnergy: staged.screen === SCREEN_GOAL ? 1 : 0,
-      banner,
-      restartLabel: null,
-      muted: false,
-      mousePitch: null,
-    });
-    painted += 1;
-    if (painted < 2) requestAnimationFrame(paint);
-    else window.__shotReady = true;
-  }
-  requestAnimationFrame(paint);
 }
 
-function runGame() {
-  const input = createInput(canvas);
-  let accumulator = 0;
-  let last = performance.now();
-  reselect();
+let last = performance.now();
+let acc = 0;
+let controlT = 0;
+const DT = 1 / 60;
 
-  function startMatch() {
-    world.reset();
-    started = true;
-    paused = false;
-    screen = SCREEN_PLAY;
-    banner = null;
-    restartLabel = null;
-    reselect();
-    audio.unlock();
-    audio.click();
-    announce('Playing. Meadow FC kick off.');
-  }
-
-  function driveHuman(dt) {
-    const player = state.players.find((p) => p.id === selectedId);
-    if (!player) return;
-    const move = input.move();
-    const c = player.control;
-    c.mx = move.x;
-    c.my = move.y;
-    c.sprint = input.sprint();
-    c.shootHeld = input.isShootHeld();
-    // Aim: the mouse position on the pitch when it is over the pitch.
-    const mouse = input.mouse();
-    if (mouse.inside) {
-      const pitch = renderer.toPitch(mouse.x, mouse.y);
-      c.aim = { x: pitch.x, y: pitch.y };
-    } else {
-      c.aim = null;
-    }
-  }
-
-  function passToward(point) {
-    const player = state.players.find((p) => p.id === selectedId);
-    if (!player || state.ball.carrier !== player.id) return;
-    // Pass to the point, leading the nearest teammate to it.
-    let mate = null;
-    let bestD = Infinity;
-    for (const p of state.players) {
-      if (p.team !== 'home' || p === player || p.role === 'gk') continue;
-      const d = Math.hypot(p.x - point.x, p.y - point.y);
-      if (d < bestD) {
-        bestD = d;
-        mate = p;
-      }
-    }
-    const target = mate && bestD < 260
-      ? { x: mate.x + mate.vx * 0.25, y: mate.y + mate.vy * 0.25 }
-      : point;
-    player.control.passTo = target;
-    if (mate) selectedId = mate.id;
-  }
-
-  function handleActions() {
-    const { actions, clicked } = input.takeActions();
-    if (actions & ACTION_MUTE) {
-      audio.setMuted(!audio.isMuted());
-      announce(audio.isMuted() ? 'Muted.' : 'Sound on.');
-    }
-    if (!started) {
-      if (actions & ACTION_CONFIRM) startMatch();
-      return;
-    }
-    if (screen === SCREEN_FULLTIME) {
-      if (actions & ACTION_CONFIRM) startMatch();
-      return;
-    }
-    if (actions & ACTION_PAUSE) {
-      if (screen === SCREEN_PLAY) {
-        paused = true;
-        screen = SCREEN_PAUSED;
-        announce('Paused.');
-      } else if (screen === SCREEN_PAUSED) {
-        paused = false;
-        screen = SCREEN_PLAY;
-        announce('Playing.');
-      }
-    }
-    if (paused || screen !== SCREEN_PLAY) return;
-    if (actions & ACTION_PASS) {
-      const player = state.players.find((p) => p.id === selectedId);
-      if (player && state.ball.carrier === player.id) {
-        // Pass ahead, toward the facing direction.
-        passToward({
-          x: player.x + Math.cos(player.face) * 220,
-          y: player.y + Math.sin(player.face) * 220,
-        });
-      }
-    }
-    if (clicked) {
-      const pitch = renderer.toPitch(clicked.x, clicked.y);
-      passToward(pitch);
-    }
-  }
-
-  function step() {
-    reselect();
-    driveHuman();
-    ai.decide(world, 'home', selectedId);
-    ai.decide(world, 'away', null);
-    const events = world.step(STEP);
-    if (state.phase === PHASE_RESTART && state.restart) {
-      restartLabel = restartText(state.restart.kind, state.restart.team);
-    } else if (state.phase !== PHASE_RESTART) {
-      restartLabel = null;
-    }
-    if (state.phase === PHASE_PLAY) {
-      screen = SCREEN_PLAY;
-      banner = null;
-    } else if (state.phase === PHASE_GOAL) {
-      screen = SCREEN_GOAL;
-    } else if (state.phase === PHASE_HALFTIME) {
-      screen = SCREEN_HALFTIME;
-    } else if (state.phase === PHASE_FULLTIME) {
-      screen = SCREEN_FULLTIME;
-    }
-    if (performance.now() > crowdUntil) crowdEnergy = 0;
-    handleEvents(events);
-  }
-
-  function frame(now) {
-    requestAnimationFrame(frame);
-    accumulator += Math.min((now - last) / 1000, MAX_FRAME);
-    last = now;
-    handleActions();
-    if (started && !paused && screen !== SCREEN_FULLTIME) {
-      while (accumulator >= STEP) {
-        step();
-        accumulator -= STEP;
-      }
-    } else {
-      accumulator = 0;
-    }
-    renderer.draw(state, started ? screen : SCREEN_TITLE, {
-      selectedId,
-      crowdEnergy,
-      banner,
-      restartLabel,
-      muted: audio.isMuted(),
-      mousePitch: (() => {
-        const mouse = input.mouse();
-        return mouse.inside ? renderer.toPitch(mouse.x, mouse.y) : null;
-      })(),
-    });
-  }
-
-  document.addEventListener('visibilitychange', () => {
-    if (document.hidden && started && screen === SCREEN_PLAY) {
-      paused = true;
-      screen = SCREEN_PAUSED;
-      announce('Paused.');
-    }
-  });
-
-  canvas.addEventListener('mousedown', () => audio.unlock());
-  announce('Meadow Cup. Press Enter to kick off.');
+function frame(now) {
   requestAnimationFrame(frame);
+  let dt = (now - last) / 1000;
+  last = now;
+  if (dt > 0.1) dt = 0.1;
+  acc += dt;
+
+  // Edge-triggered keys.
+  if (input.pressed.has('enter')) {
+    if (world.phase === 'title' || world.phase === 'fulltime') {
+      audio.ensure();
+      audio.click();
+      startMatch(world);
+      view.controlled = pickControlled(world);
+      view.paused = false;
+    }
+  }
+  if (input.pressed.has('pause') && world.phase === 'play') {
+    view.paused = !view.paused;
+    audio.click();
+  }
+  if (input.pressed.has('mute')) {
+    view.muted = audio.toggleMute();
+  }
+  if (input.click && world.phase === 'title') {
+    audio.ensure();
+    audio.click();
+    startMatch(world);
+    view.controlled = pickControlled(world);
+  } else if (input.click && world.phase === 'fulltime') {
+    audio.ensure();
+    startMatch(world);
+    view.controlled = pickControlled(world);
+  }
+
+  while (acc >= DT) {
+    acc -= DT;
+    if (world.phase === 'play' && !view.paused) {
+      const controlled = new Array(10).fill(false);
+      controlled[view.controlled] = true;
+      const intents = aiIntents(world, controlled);
+      intents[view.controlled] = humanIntent();
+      step(world, DT, intents);
+      playEventSounds();
+      controlT += DT;
+      if (controlT > 0.5) {
+        controlT = 0;
+        view.controlled = pickControlled(world);
+      }
+    } else if (world.phase === 'goal' || world.phase === 'halftime') {
+      step(world, DT, new Array(10).fill(null));
+      playEventSounds();
+    }
+  }
+
+  audio.crowdBed(renderer.state.cheer);
+  renderer.draw(world, view, dt, now / 1000);
+  updateStatus();
+  consumeEdges(input);
 }
 
-if (shot) runShot(shot);
-else runGame();
+requestAnimationFrame(frame);
 
-// Debug handle for automated play tests: the live state, the screen and the
-// clock. Read-only; the game never writes through it.
-window.__meadowCup = {
-  get state() {
-    return state;
-  },
-  get screen() {
-    return started ? screen : SCREEN_TITLE;
-  },
-  get selectedId() {
-    return selectedId;
-  },
+// Debug handle for the play test and the screenshot driver.
+window.__riversideCup = {
+  world,
+  view,
+  start: () => { startMatch(world); view.controlled = pickControlled(world); },
+  state: () => ({
+    phase: world.phase,
+    time: world.time,
+    score: [...world.score],
+    half: world.half,
+    controlled: view.controlled,
+    carrier: world.ball.carrier,
+    ball: { x: Math.round(world.ball.x), y: Math.round(world.ball.y) },
+    stats: JSON.parse(JSON.stringify(world.stats)),
+  }),
 };
